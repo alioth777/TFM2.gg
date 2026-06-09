@@ -28,8 +28,17 @@ const championTabs = [
   ["build", "상대·시너지·빌드"],
 ];
 
-const patches = [["all", "전체 패치"], ...(DATA.patches || []).map((version) => [version, version])];
-const defaultPatch = DATA.patches?.length ? DATA.patches[DATA.patches.length - 1] : "all";
+const PATCH_RECENT_3 = "__recent3";
+const PATCH_RECENT_5 = "__recent5";
+const patchVersions = DATA.patches || [];
+const recentPatchVersions3 = patchVersions.slice(-3);
+const recentPatchVersions5 = patchVersions.slice(-5);
+const patchGroupOptions = [
+  recentPatchVersions3.length > 1 ? [PATCH_RECENT_3, "최근 3패치"] : null,
+  recentPatchVersions5.length > 1 ? [PATCH_RECENT_5, "최근 5패치"] : null,
+].filter(Boolean);
+const patches = [["all", "전체 패치"], ...patchGroupOptions, ...patchVersions.map((version) => [version, version])];
+const defaultPatch = patchVersions.length ? patchVersions[patchVersions.length - 1] : "all";
 
 const tierPresets = [
   ["classic", "클래식", { win: 1, pick: 0.2, ban: 0.2 }],
@@ -133,6 +142,7 @@ const championById = new Map(DATA.champions.map((champ) => [champ.id, champ]));
 const roleLabels = Object.fromEntries(roles);
 const scopeLabels = Object.fromEntries(scopes);
 const leagueMeta = DATA.leagueMeta || {};
+const patchAggregateCache = new Map();
 let metaTierCache = null;
 let addonPolicySettings = {
   addonPolicyPreset: "followDashboard",
@@ -146,6 +156,405 @@ let addonPolicySettings = {
 let addonPolicyBusy = false;
 let addonPolicyMenuOpen = false;
 let tierPolicyGateMenuOpen = false;
+
+function selectedPatchVersions(patch = state.patch) {
+  if (patch === "all") return null;
+  if (patch === PATCH_RECENT_3) return recentPatchVersions3;
+  if (patch === PATCH_RECENT_5) return recentPatchVersions5;
+  return patch ? [patch] : [];
+}
+
+function selectedPatchCacheKey(patch = state.patch) {
+  const versions = selectedPatchVersions(patch);
+  return versions ? versions.join(",") : "all";
+}
+
+function isPatchGroupSelection(patch = state.patch) {
+  return patch === PATCH_RECENT_3 || patch === PATCH_RECENT_5;
+}
+
+function patchMatchesVersion(version, patch = state.patch) {
+  const versions = selectedPatchVersions(patch);
+  return !versions || versions.includes(version);
+}
+
+function patchDisplayLabel(patch = state.patch) {
+  if (patch === "all") return "전체";
+  if (patch === PATCH_RECENT_3) return "최근 3패치";
+  if (patch === PATCH_RECENT_5) return "최근 5패치";
+  return patch;
+}
+
+function cachedPatchAggregate(key, build) {
+  if (!patchAggregateCache.has(key)) {
+    patchAggregateCache.set(key, build());
+  }
+  return patchAggregateCache.get(key);
+}
+
+function counterTotal(counter) {
+  return Object.values(counter || {}).reduce((sum, value) => sum + Number(value || 0), 0);
+}
+
+function sumNumericField(rows, field) {
+  let seen = false;
+  let total = 0;
+  for (const row of rows) {
+    if (!row || row[field] === null || row[field] === undefined) continue;
+    const value = Number(row[field]);
+    if (!Number.isFinite(value)) continue;
+    seen = true;
+    total += value;
+  }
+  return seen ? total : null;
+}
+
+function sumCounterField(rows, field) {
+  const out = {};
+  for (const row of rows) {
+    for (const [key, value] of Object.entries(sourceCounter(row, field))) {
+      out[key] = (out[key] || 0) + Number(value || 0);
+    }
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+function sumObjectCounters(...items) {
+  const out = {};
+  for (const item of items) {
+    if (!item || typeof item !== "object") continue;
+    for (const [key, value] of Object.entries(item)) {
+      out[key] = (out[key] || 0) + Number(value || 0);
+    }
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+function statsOpportunityTotal(stats) {
+  let best = 0;
+  for (const row of Object.values(stats || {})) {
+    const sourceTotal = counterTotal(sourceCounter(row, "sourceMatchCounts"));
+    best = Math.max(best, sourceTotal, Number(row?.pickOpportunities || 0), Number(row?.totalMatch || 0));
+  }
+  return best;
+}
+
+function statsBanOpportunityTotal(stats) {
+  let best = 0;
+  for (const row of Object.values(stats || {})) {
+    best = Math.max(best, Number(row?.banOpportunities || 0), Number(sourceCounter(row, "sourceMatchCounts").tournament || 0));
+  }
+  return best || null;
+}
+
+function sourceMatchTotalsForStats(stats) {
+  const totals = {};
+  for (const row of Object.values(stats || {})) {
+    for (const [source, value] of Object.entries(sourceCounter(row, "sourceMatchCounts"))) {
+      totals[source] = Math.max(totals[source] || 0, Number(value || 0));
+    }
+  }
+  if (!Object.keys(totals).length) {
+    const fallback = statsOpportunityTotal(stats);
+    if (fallback) totals.overall = fallback;
+  }
+  return totals;
+}
+
+function aggregateSourceMatchTotals(statsList) {
+  const totals = {};
+  for (const stats of statsList) {
+    for (const [source, value] of Object.entries(sourceMatchTotalsForStats(stats))) {
+      totals[source] = (totals[source] || 0) + Number(value || 0);
+    }
+  }
+  return totals;
+}
+
+function mergePositionStats(rows) {
+  const out = {};
+  for (const row of rows) {
+    for (const [role, values] of Object.entries(row?.byPosition || {})) {
+      out[role] ||= {};
+      for (const [key, value] of Object.entries(values || {})) {
+        out[role][key] = (out[role][key] || 0) + Number(value || 0);
+      }
+    }
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+function topItemKey(item) {
+  if (!item) return "";
+  if (item.id !== undefined && item.id !== null) return `id:${item.id}`;
+  if (item.icon) return `icon:${item.icon}`;
+  return item.key || item.name || "";
+}
+
+function mergeTopItems(rows, limit = 8) {
+  const byItem = new Map();
+  for (const row of rows) {
+    for (const item of row?.topItems || []) {
+      const key = topItemKey(item);
+      if (!key) continue;
+      const current = byItem.get(key) || { ...item, count: 0 };
+      current.count += Number(item.count || 0);
+      byItem.set(key, current);
+    }
+  }
+  return [...byItem.values()]
+    .sort((a, b) => Number(b.count || 0) - Number(a.count || 0) || String(a.name || a.key).localeCompare(String(b.name || b.key), "ko"))
+    .slice(0, limit);
+}
+
+function simpleDisplayTier(row) {
+  const sample = Number(row.pickCount || 0);
+  const winRate = Number(row.winRate);
+  if (sample < 5 || !Number.isFinite(winRate)) return "-";
+  if (winRate >= 62) return "OP";
+  if (winRate >= 57) return "1";
+  if (winRate >= 53) return "2";
+  if (winRate >= 49) return "3";
+  return "4";
+}
+
+function emptyMergedStat(draftMentions = 0) {
+  return {
+    pickCount: null,
+    wins: null,
+    losses: null,
+    winRate: null,
+    pickRate: null,
+    banCount: null,
+    banRate: null,
+    banPickRate: null,
+    dealt: null,
+    taken: null,
+    healing: null,
+    kills: null,
+    deaths: null,
+    assists: null,
+    cs: null,
+    gold: null,
+    itemCounts: null,
+    topItems: [],
+    linePhase: null,
+    byPosition: null,
+    pickOpportunities: null,
+    banOpportunities: null,
+    sourceMatchCounts: null,
+    sourcePickCounts: null,
+    sourceBanCounts: null,
+    draftMentions,
+    source: "not_collected",
+    confidence: "none",
+    tier: "-",
+  };
+}
+
+function mergeStatRows(rows, context) {
+  const draftMentions = sumNumericField(rows, "draftMentions") || 0;
+  const out = emptyMergedStat(draftMentions);
+  const picks = sumNumericField(rows, "pickCount") || 0;
+  const wins = sumNumericField(rows, "wins") || 0;
+  const lossesFromRows = sumNumericField(rows, "losses");
+  const losses = lossesFromRows === null ? Math.max(0, picks - wins) : lossesFromRows;
+  const bansSeen = rows.some((row) => row?.banCount !== null && row?.banCount !== undefined);
+  const bans = bansSeen ? sumNumericField(rows, "banCount") || 0 : null;
+  const numericFields = ["dealt", "taken", "healing", "kills", "deaths", "assists", "cs", "gold"];
+  const hasAnyValue = picks > 0 || Number(bans || 0) > 0 || numericFields.some((field) => (sumNumericField(rows, field) || 0) > 0);
+  if (!hasAnyValue) {
+    return out;
+  }
+
+  const sourceMatches = Object.keys(context.sourceMatchCounts || {}).length ? { ...context.sourceMatchCounts } : null;
+  const sourcePicks = sumCounterField(rows, "sourcePickCounts") || {};
+  const sourceBans = sumCounterField(rows, "sourceBanCounts") || {};
+  if (sourceMatches) {
+    for (const source of Object.keys(sourceMatches)) {
+      sourcePicks[source] ||= 0;
+      sourceBans[source] ||= 0;
+    }
+  }
+  const pickOpportunities = counterTotal(sourceMatches) || context.pickOpportunities || 0;
+  const banOpportunities = sourceMatches?.tournament || context.banOpportunities || null;
+  const linePhase = sumObjectCounters(...rows.map((row) => row?.linePhase));
+  const byPosition = mergePositionStats(rows);
+  const itemCounts = sumObjectCounters(...rows.map((row) => row?.itemCounts));
+
+  for (const field of numericFields) {
+    out[field] = sumNumericField(rows, field);
+  }
+  out.pickCount = picks;
+  out.wins = wins;
+  out.losses = losses;
+  out.winRate = picks ? round1((wins / picks) * 100) : null;
+  out.pickRate = pickOpportunities ? round1((picks / pickOpportunities) * 100) : null;
+  out.banCount = bans;
+  out.banRate = bans !== null && banOpportunities ? round1((bans / banOpportunities) * 100) : null;
+  out.banPickRate = pickOpportunities ? round1(((picks + Number(bans || 0)) / pickOpportunities) * 100) : null;
+  out.itemCounts = itemCounts;
+  out.topItems = mergeTopItems(rows);
+  out.linePhase = linePhase;
+  out.byPosition = byPosition;
+  out.totalMatch = pickOpportunities || null;
+  out.pickOpportunities = pickOpportunities || null;
+  out.banOpportunities = banOpportunities;
+  out.sourceMatchCounts = sourceMatches;
+  out.sourcePickCounts = Object.keys(sourcePicks).length ? sourcePicks : null;
+  out.sourceBanCounts = Object.keys(sourceBans).length ? sourceBans : null;
+  out.source = "patch_group";
+  out.confidence = rows.some((row) => row?.confidence === "exported") ? "exported" : "partial";
+  out.tier = simpleDisplayTier(out);
+  return out;
+}
+
+function mergeStatsPayload(statsList) {
+  const valid = statsList.filter(Boolean);
+  if (!valid.length) return {};
+  const sourceMatchCounts = aggregateSourceMatchTotals(valid);
+  const pickOpportunities = counterTotal(sourceMatchCounts) || valid.reduce((sum, stats) => sum + statsOpportunityTotal(stats), 0);
+  const banOpportunities = sourceMatchCounts.tournament || valid.reduce((sum, stats) => sum + Number(statsBanOpportunityTotal(stats) || 0), 0) || null;
+  const out = {};
+  for (const champ of DATA.champions || []) {
+    const rows = valid.map((stats) => stats?.[champ.id]).filter(Boolean);
+    out[champ.id] = mergeStatRows(rows, { sourceMatchCounts, pickOpportunities, banOpportunities });
+  }
+  return out;
+}
+
+function relationTableFromMap(map, reverse, balanced = false, minGames = null) {
+  const out = {};
+  for (const [champ, others] of map.entries()) {
+    let rows = [...others.entries()]
+      .map(([other, stat]) => ({
+        champion: other,
+        games: stat.games,
+        wins: stat.wins,
+        winRate: stat.games ? round1((stat.wins / stat.games) * 100) : null,
+      }))
+      .filter((row) => row.games > 0);
+    if (minGames) {
+      rows = rows.filter((row) => row.games >= minGames);
+    } else if (rows.some((row) => row.games >= 5)) {
+      rows = rows.filter((row) => row.games >= 5);
+    } else if (rows.some((row) => row.games >= 3)) {
+      rows = rows.filter((row) => row.games >= 3);
+    }
+    if (balanced) {
+      const hard = [...rows]
+        .sort((a, b) => Number(a.winRate || 0) - Number(b.winRate || 0) || Math.min(b.games, 30) - Math.min(a.games, 30) || b.games - a.games)
+        .slice(0, 12);
+      const easy = [...rows]
+        .sort((a, b) => Number(b.winRate || 0) - Number(a.winRate || 0) || Math.min(b.games, 30) - Math.min(a.games, 30) || b.games - a.games)
+        .slice(0, 12);
+      const selected = new Map();
+      for (const row of [...hard, ...easy]) {
+        selected.set(row.champion, row);
+      }
+      rows = [...selected.values()];
+    } else {
+      rows.sort((a, b) => {
+        const rateA = Number(a.winRate || 0);
+        const rateB = Number(b.winRate || 0);
+        return reverse
+          ? rateB - rateA || Math.min(b.games, 30) - Math.min(a.games, 30) || b.games - a.games
+          : rateA - rateB || Math.min(b.games, 30) - Math.min(a.games, 30) || b.games - a.games;
+      });
+      rows = rows.slice(0, 12);
+    }
+    out[champ] = rows;
+  }
+  return out;
+}
+
+function mergeRelationKind(payloads, kind, reverse) {
+  const merged = new Map();
+  for (const payload of payloads) {
+    for (const [champ, rows] of Object.entries(payload?.[kind] || {})) {
+      if (!merged.has(champ)) merged.set(champ, new Map());
+      const byOther = merged.get(champ);
+      for (const row of rows || []) {
+        const stat = byOther.get(row.champion) || { games: 0, wins: 0 };
+        stat.games += Number(row.games || row.count || 0);
+        stat.wins += Number(row.wins || 0);
+        byOther.set(row.champion, stat);
+      }
+    }
+  }
+  return relationTableFromMap(merged, reverse, kind === "counters", ["pairs", "counters"].includes(kind) ? 15 : null);
+}
+
+function mergeRelationshipPayloadsClient(payloads) {
+  const valid = payloads.filter(Boolean);
+  return {
+    groups: valid.reduce((sum, payload) => sum + Number(payload.groups || 0), 0),
+    pairs: mergeRelationKind(valid, "pairs", true),
+    counters: mergeRelationKind(valid, "counters", false),
+  };
+}
+
+function mergeLaneSynergyPayloadsClient(payloads) {
+  const byCombo = new Map();
+  const comboKeys = ["bot_support", "top_jungle", "mid_jungle"];
+  for (const combo of comboKeys) {
+    byCombo.set(combo, new Map());
+  }
+  for (const payload of payloads) {
+    for (const [combo, rows] of Object.entries(payload || {})) {
+      if (!byCombo.has(combo)) byCombo.set(combo, new Map());
+      const map = byCombo.get(combo);
+      for (const row of rows || []) {
+        const key = `${row.leftChampion}|${row.rightChampion}`;
+        const stat = map.get(key) || { leftChampion: row.leftChampion, rightChampion: row.rightChampion, games: 0, wins: 0 };
+        stat.games += Number(row.games || 0);
+        stat.wins += Number(row.wins || 0);
+        map.set(key, stat);
+      }
+    }
+  }
+  const out = {};
+  for (const [combo, map] of byCombo.entries()) {
+    let rows = [...map.values()]
+      .map((row) => ({ ...row, winRate: row.games ? round1((row.wins / row.games) * 100) : null }))
+      .filter((row) => row.games >= 5);
+    rows.sort((a, b) => Number(b.winRate || 0) - Number(a.winRate || 0) || Math.min(b.games, 30) - Math.min(a.games, 30) || b.games - a.games);
+    out[combo] = rows.slice(0, 20);
+  }
+  return out;
+}
+
+function aggregatePatchPayload(kind, payloads, fallback) {
+  if (!payloads.length) return fallback;
+  if (kind === "stats") return mergeStatsPayload(payloads);
+  if (kind === "relationships") return mergeRelationshipPayloadsClient(payloads);
+  if (kind === "laneSynergies") return mergeLaneSynergyPayloadsClient(payloads);
+  return fallback;
+}
+
+function aggregateScopePatchPayload(kind, scope, fallback) {
+  const versions = selectedPatchVersions() || [];
+  const key = `${kind}|scope|${scope}|${selectedPatchCacheKey()}`;
+  return cachedPatchAggregate(key, () =>
+    aggregatePatchPayload(
+      kind,
+      versions.map((version) => DATA[`${kind}ByPatch`]?.[version]?.[scope]).filter(Boolean),
+      fallback
+    )
+  );
+}
+
+function aggregateSplitPatchPayload(source, kind, split, fallback, scope = state.scope) {
+  const versions = selectedPatchVersions() || [];
+  const key = `${kind}|split|${scope}|${split.axis}|${split.key}|${selectedPatchCacheKey()}`;
+  return cachedPatchAggregate(key, () =>
+    aggregatePatchPayload(
+      kind,
+      versions.map((version) => source[`${kind}ByPatch`]?.[split.axis]?.[version]?.[split.key]).filter(Boolean),
+      fallback
+    )
+  );
+}
 
 function splitPayloadForScope(scope = state.scope) {
   if (scope === "overall") return DATA.combinedSplits || {};
@@ -202,10 +611,12 @@ function activeTournamentSplit(scope = state.scope) {
   const split = parseTournamentSplit(state.tournamentSplit, scope);
   if (!split) return null;
   const source = splitPayloadForScope(scope);
-  const stats = state.patch !== "all"
-    ? source.statsByPatch?.[split.axis]?.[state.patch]?.[split.key]
-    : source.stats?.[split.axis]?.[split.key];
-  return stats ? split : null;
+  const stats = state.patch === "all"
+    ? source.stats?.[split.axis]?.[split.key]
+    : isPatchGroupSelection()
+      ? aggregateSplitPatchPayload(source, "stats", split, {}, scope)
+      : source.statsByPatch?.[split.axis]?.[state.patch]?.[split.key];
+  return stats && Object.keys(stats).length ? split : null;
 }
 
 function splitKeyForMatch(match, axis) {
@@ -233,6 +644,9 @@ function splitScopedPayload(kind, fallback, scope = state.scope) {
   if (!split) return fallback;
   const source = splitPayloadForScope(scope);
   if (state.patch !== "all") {
+    if (isPatchGroupSelection()) {
+      return aggregateSplitPatchPayload(source, kind, split, fallback, scope);
+    }
     return source[`${kind}ByPatch`]?.[split.axis]?.[state.patch]?.[split.key] || fallback;
   }
   return source[kind]?.[split.axis]?.[split.key] || fallback;
@@ -244,6 +658,7 @@ function scopedStats() {
     return splitScopedPayload("stats", {});
   }
   if (state.patch !== "all") {
+    if (isPatchGroupSelection()) return aggregateScopePatchPayload("stats", state.scope, {});
     return DATA.statsByPatch?.[state.patch]?.[state.scope] || {};
   }
   return DATA.statsByScope?.[state.scope] || DATA.stats || {};
@@ -255,6 +670,7 @@ function scopedRelations() {
     return splitScopedPayload("relationships", { groups: 0, pairs: {}, counters: {} });
   }
   if (state.patch !== "all") {
+    if (isPatchGroupSelection()) return aggregateScopePatchPayload("relationships", state.scope, { groups: 0, pairs: {}, counters: {} });
     return DATA.relationshipsByPatch?.[state.patch]?.[state.scope] || { groups: 0, pairs: {}, counters: {} };
   }
   return DATA.relationshipsByScope?.[state.scope] || { pairs: DATA.relationships || {}, counters: {} };
@@ -266,6 +682,7 @@ function statOf(id, scope = state.scope) {
     return (splitScopedPayload("stats", {}) || {})[id] || {};
   }
   if (state.patch !== "all") {
+    if (isPatchGroupSelection()) return (aggregateScopePatchPayload("stats", scope, {}) || {})[id] || {};
     return (DATA.statsByPatch?.[state.patch]?.[scope] || {})[id] || {};
   }
   return (DATA.statsByScope?.[scope] || DATA.stats || {})[id] || {};
@@ -277,6 +694,7 @@ function scopedLaneSynergies() {
     return splitScopedPayload("laneSynergies", {});
   }
   if (state.patch !== "all") {
+    if (isPatchGroupSelection()) return aggregateScopePatchPayload("laneSynergies", state.scope, {});
     return DATA.laneSynergiesByPatch?.[state.patch]?.[state.scope] || {};
   }
   return DATA.laneSynergiesByScope?.[state.scope] || {};
@@ -284,13 +702,15 @@ function scopedLaneSynergies() {
 
 function roleTotalMatches(scope = state.scope, role = state.role) {
   const split = scope === state.scope ? activeTournamentSplit() : null;
-  const stats = state.patch !== "all"
+  const stats = state.patch === "all"
     ? split
       ? splitScopedPayload("stats", {})
-      : DATA.statsByPatch?.[state.patch]?.[scope] || {}
+      : DATA.statsByScope?.[scope] || DATA.stats || {}
     : split
       ? splitScopedPayload("stats", {})
-      : DATA.statsByScope?.[scope] || DATA.stats || {};
+      : isPatchGroupSelection()
+        ? aggregateScopePatchPayload("stats", scope, {})
+        : DATA.statsByPatch?.[state.patch]?.[scope] || {};
   if (role === "all") {
     return Math.max(...Object.values(stats).map((row) => row.totalMatch || 0), 0);
   }
@@ -1839,7 +2259,7 @@ function renderSummary(champs) {
   document.getElementById("summaryGrid").innerHTML = `
     <div class="summary-card"><span>범위</span><strong>${scopeLabels[state.scope]}</strong></div>
     <div class="summary-card"><span>지역/세부 범위</span><strong>${splitLabel}</strong></div>
-    <div class="summary-card"><span>패치</span><strong>${state.patch === "all" ? "전체" : state.patch}</strong></div>
+    <div class="summary-card"><span>패치</span><strong>${patchDisplayLabel()}</strong></div>
     <div class="summary-card"><span>통계 수집 챔피언</span><strong>${collected}</strong></div>
     <div class="summary-card"><span>픽 표본</span><strong>${totalPicks.toLocaleString()}</strong></div>
     <div class="summary-card"><span>관계 경기 표본</span><strong>${(relations.groups || 0).toLocaleString()}</strong></div>
@@ -2147,7 +2567,7 @@ function percentFrom(wins, games) {
 function scopedMatchAnalysisRows(options = {}) {
   let rows = DATA.matchAnalysis || [];
   if (!options.ignorePatch && state.patch !== "all") {
-    rows = rows.filter((row) => row.version === state.patch);
+    rows = rows.filter((row) => patchMatchesVersion(row.version));
   }
   if (state.scope !== "all" && state.scope !== "overall") {
     rows = rows.filter((row) => row.source === state.scope);
@@ -2291,9 +2711,7 @@ function trendMetricFromStat(stat, denominator) {
 }
 
 function championPatchStatTrend(championId) {
-  const patchesForTrend = state.patch === "all"
-    ? DATA.patches || []
-    : (DATA.patches || []).filter((patch) => patch === state.patch);
+  const patchesForTrend = selectedPatchVersions() || DATA.patches || [];
   const rows = patchesForTrend
     .map((patch, index) => {
       const stats = statsForPatchScope(patch);
@@ -3016,7 +3434,7 @@ function renderMatchList(rows) {
     return `<div class="match-empty">조건에 맞는 리플레이가 없어.</div>`;
   }
   return `<div class="match-list">${rows
-    .slice(0, 80)
+    .slice(0, 6000)
     .map((match) => {
       const active = String(state.selectedMatch) === String(match.id);
       return `<button class="match-list-item ${active ? "active" : ""}" data-match="${match.id}">
@@ -3033,10 +3451,10 @@ function matchFilterSummary(rows) {
   const allPatchCount = allPatchMatchRowsForScope().length;
   const parts = [`${fmt(rows.length)}개 표시`];
   if (state.patch !== "all") {
-    parts.push(`현재 패치 ${fmt(currentPatchCount)}개`);
+    parts.push(`${patchDisplayLabel()} ${fmt(currentPatchCount)}개`);
     parts.push(`전체 패치 ${fmt(allPatchCount)}개`);
   } else {
-    parts.push("최대 80개 목록 표시");
+    parts.push("최대 6,000개 목록 표시");
   }
   return parts.join(" · ");
 }
@@ -3045,11 +3463,12 @@ function matchPatchNotice() {
   if (state.patch === "all") return "";
   const currentPatchCount = patchFilteredMatches().length;
   const allPatchCount = allPatchMatchRowsForScope().length;
+  const label = patchDisplayLabel();
   if (shouldUseAllPatchReplaySearch()) {
-    return `<div class="notice compact">현재 선택한 패치 ${state.patch}에는 검색 결과가 없어서 전체 패치에서 찾은 리플레이를 보여주고 있어.</div>`;
+    return `<div class="notice compact">현재 선택한 패치 ${label}에는 검색 결과가 없어서 전체 패치에서 찾은 리플레이를 보여주고 있어.</div>`;
   }
   if (allPatchCount > currentPatchCount) {
-    return `<div class="notice compact">현재 패치 ${state.patch} 기준 ${fmt(currentPatchCount)}개만 표시 중이야. 전체 대회 리플레이는 ${fmt(allPatchCount)}개야.</div>`;
+    return `<div class="notice compact">현재 패치 ${label} 기준 ${fmt(currentPatchCount)}개만 표시 중이야. 전체 대회 리플레이는 ${fmt(allPatchCount)}개야.</div>`;
   }
   return "";
 }
